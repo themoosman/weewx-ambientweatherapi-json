@@ -10,6 +10,7 @@ from ambient_api.ambientapi import AmbientAPI
 import time
 import syslog
 import logging
+import math
 import weedb
 import weewx.drivers
 import weeutil.weeutil
@@ -116,54 +117,40 @@ class AmbientWeatherAPI(weewx.drivers.AbstractDevice):
             else:
                 return 0.0
 
+    @staticmethod
+    def _rain_total(value):
+        """Return a usable daily counter or None for an unavailable reading."""
+        try:
+            total = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return total if math.isfinite(total) and total >= 0 else None
+
     def check_rain_rate(self, dailyrainin):
-        """Read previous daily rain total, and write most recent daily rain back to file"""
-        correctedRain = dailyrainin
+        """Calculate interval rain only between consecutive valid observations."""
+        current = self._rain_total(dailyrainin)
         try:
             if path.exists(self.rainfilepath):
-                log.debug('Opening file: %s' % (self.rainfilepath))
-                intervalRain = open(self.rainfilepath, 'r')
-                try:
-                    lastRain = float(intervalRain.read())
-                except ValueError:
-                    log.error('String value found. Assuming zero interval rain and recording current value')
-                    lastRain = dailyrainin
-                intervalRain.close()
-                log.debug('Previous daily rain: %s' % str(lastRain))
+                with open(self.rainfilepath) as rain_file:
+                    previous = self._rain_total(rain_file.read())
+                if previous is None and current is None:
+                    return None
             else:
-                log.debug('No previous value found for rain, assuming interval of 0 and recording daily value')
-                lastRain = dailyrainin
+                # Preserve the zero interval on first startup with a valid gauge.
+                previous = current
 
-            if dailyrainin is None:
-                log.info("Daily rain (from API) is none, skipping calculation")
-                return 0
+            # An empty cache marks a gap, even if the driver restarts during it.
+            with open(self.rainfilepath, 'w') as rain_file:
+                if current is not None:
+                    rain_file.write(str(current))
+        except OSError as e:
+            log.error("Cannot update daily rain cache: %s", e)
+            return None
 
-            if lastRain is None:
-                log.info("Previous rain (from cache) is none, skipping calculation")
-                return 0
-
-            log.debug('Reported daily rain: %s' % str(dailyrainin))
-
-            if lastRain > dailyrainin:
-                correctedRain = dailyrainin
-                log.debug('Recorded rain is more than reported rain; using reported rain')
-            else:
-                correctedRain = dailyrainin - lastRain
-                # temp
-                # log.info('Previous daily rain: %s' % str(lastRain))
-                # log.info('Reported daily rain: %s' % str(dailyrainin))
-                # log.info('Calculated interval rain: %s' % str(correctedRain))
-
-            log.debug('Calculated interval rain: %s' % str(correctedRain))
-            intervalRain = open(self.rainfilepath, 'w')
-            intervalRain.write(str(dailyrainin))
-            intervalRain.close()
-
-        except Exception as e:
-            log.error("%s driver, function: %s encountered an error." % (DRIVER_NAME, "check_rain_rate"))
-            log.error("Error caught was: %s" % e)
-
-        return correctedRain
+        if current is None or previous is None:
+            return None
+        # A lower daily counter indicates a reset at midnight.
+        return current if current < previous else current - previous
 
     def get_packet_mapping(self):
         """Gets the mapping of weewx values (key) to AmbientAPI values (value)."""
@@ -338,16 +325,11 @@ class AmbientWeatherAPI(weewx.drivers.AbstractDevice):
                     error_occured = False
                     raise Exception('Previous error occured, skipping packet build.')
 
-                dailyrainin = 0.0
-                # Check the API for dai
-                if 'dailyrainin' in data.keys():
-                    dailyrainin = self.get_float(data['dailyrainin'])
-
                 # Create the initial packet dict
                 _packet = {
                     'dateTime': current_observation,
                     'usUnits': weewx.US,
-                    'rain': self.check_rain_rate(dailyrainin),
+                    'rain': self.check_rain_rate(data.get('dailyrainin')),
                 }
 
                 # Key is weewx packet, value is Ambient value
